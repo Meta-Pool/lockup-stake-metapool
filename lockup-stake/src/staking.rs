@@ -1,6 +1,7 @@
 use near_sdk::is_promise_success;
 use near_sdk::json_types::U64;
 use near_sdk::log;
+use near_sdk::PromiseOrValue;
 use near_sdk::PromiseResult;
 
 use crate::ext_contract;
@@ -16,13 +17,15 @@ use crate::*;
 ///  75TGAS for DEPOSIT_AND_STAKE
 /// Requires 175TGAS for withdraw_all_from_staking_pool - https://github.com/near/core-contracts/blob/dad58eb5f968c25913e746028ad63980506f5890/lockup/src/owner.rs#L256
 pub const META_POOL_DEPOSIT_AND_STAKE_GAS: u64 = 30 * TGAS;
-pub const AFTER_STAKE_FOR_LOCKUP_GAS: u64 = 5 * TGAS;
+pub const AFTER_STAKE_FOR_LOCKUP_GAS: u64 = 20 * TGAS;
 
 pub const META_POOL_WITHDRAW_GAS: u64 = 10 * TGAS;
-pub const AFTER_WITHDRAW_GAS: u64 = 5 * TGAS;
+pub const AFTER_WITHDRAW_GAS: u64 = 20 * TGAS;
 
 pub const META_POOL_UNSTAKE_SHARES_GAS: u64 = 20 * TGAS;
-pub const AFTER_UNSTAKE_SHARES_GAS: u64 = 5 * TGAS;
+pub const AFTER_UNSTAKE_SHARES_GAS: u64 = 20 * TGAS;
+/// gas for the callback that only panics, used to report a failure to the caller
+pub const FAIL_AFTER_ROLLBACK_GAS: u64 = 5 * TGAS;
 
 /// Interface for Meta Pool
 #[ext_contract(ext_metapool)]
@@ -39,6 +42,7 @@ pub trait SelfContract {
     fn after_stake_for_lockup(&mut self, account_id: AccountId, deposited_amount: U128);
     fn after_metapool_withdraw_to_lockup(&mut self, account_id: AccountId, amount: U128);
     fn after_unstake_shares(&mut self, account_id: AccountId, num_shares: U128);
+    fn fail_after_rollback(&mut self);
 }
 
 const NOT_SUPPORTED_PLEASE_USE_DEPOSIT_AND_STAKE: &str =
@@ -106,7 +110,11 @@ impl StakingContract {
     }
     #[private]
     // continues after previous fn
-    pub fn after_stake_for_lockup(&mut self, account_id: AccountId, deposited_amount: U128) {
+    pub fn after_stake_for_lockup(
+        &mut self,
+        account_id: AccountId,
+        deposited_amount: U128,
+    ) -> PromiseOrValue<()> {
         // WARN: This is a callback after-cross-contract-call method
         // busy locks must be saved false in the state, this method SHOULD NOT PANIC
         // SO DO NOT USE `#[callback]num_shares:U128` arguments, decode the return value manually
@@ -142,8 +150,18 @@ impl StakingContract {
                 self.clear_busy_flag(&account_id);
                 // return NEARs to the lockup-account
                 Promise::new(account_id).transfer(deposited_amount.0);
+                // Our own state (busy flag, refund) is already committed above. Now report the
+                // failure to the caller (the foundation lockup contract): returning normally here
+                // would resolve the lockup's promise as Successful and make it book a deposit /
+                // withdrawal that did not happen (double counting the refunded NEAR).
+                return PromiseOrValue::Promise(ext_self::fail_after_rollback(
+                    env::current_account_id(),
+                    0,
+                    Gas(FAIL_AFTER_ROLLBACK_GAS),
+                ));
             }
         };
+        PromiseOrValue::Value(())
     }
 
     // =============
@@ -211,7 +229,11 @@ impl StakingContract {
     }
     #[private]
     // continues after previous fn
-    pub fn after_unstake_shares(&mut self, account_id: AccountId, num_shares: U128) {
+    pub fn after_unstake_shares(
+        &mut self,
+        account_id: AccountId,
+        num_shares: U128,
+    ) -> PromiseOrValue<()> {
         // WARN: This is a callback after-cross-contract-call method
         // busy locks must be saved false in the state, this method SHOULD NOT PANIC
         // SO DO NOT USE `#[callback]received_nears:U128` arguments, decode the return value manually
@@ -258,8 +280,18 @@ impl StakingContract {
                     account_id,
                     num_shares
                 );
+                // Our own state (busy flag) is already committed above. Now report the
+                // failure to the caller (the foundation lockup contract): returning normally here
+                // would resolve the lockup's promise as Successful and make it book a deposit /
+                // withdrawal that did not happen (double counting the refunded NEAR).
+                return PromiseOrValue::Promise(ext_self::fail_after_rollback(
+                    env::current_account_id(),
+                    0,
+                    Gas(FAIL_AFTER_ROLLBACK_GAS),
+                ));
             }
         };
+        PromiseOrValue::Value(())
     }
 
     // ==============
@@ -326,7 +358,11 @@ impl StakingContract {
     }
     #[private]
     // continues after previous fn
-    pub fn after_metapool_withdraw_to_lockup(&mut self, account_id: AccountId, amount: U128) {
+    pub fn after_metapool_withdraw_to_lockup(
+        &mut self,
+        account_id: AccountId,
+        amount: U128,
+    ) -> PromiseOrValue<()> {
         // WARN: This is a callback after-cross-contract-call method
         // busy locks must be saved false in the state, this method SHOULD NOT PANIC
         let amount = amount.0;
@@ -346,12 +382,28 @@ impl StakingContract {
         } else {
             // failed!
             self.clear_busy_flag(&account_id);
-            // withdraw at meta pool failed, but we can not panic here, just log
+            // withdraw at meta pool failed, but we can not panic here: it would revert the busy flag
             log!(
                 "ERROR! @{} asking for METAPOOL withdraw {} FAILED",
                 account_id,
                 amount,
             );
+            // Our own state (busy flag) is already committed above. Now report the
+            // failure to the caller (the foundation lockup contract): returning normally here
+            // would resolve the lockup's promise as Successful and make it book a deposit /
+            // withdrawal that did not happen (double counting the refunded NEAR).
+            return PromiseOrValue::Promise(ext_self::fail_after_rollback(
+                env::current_account_id(),
+                0,
+                Gas(FAIL_AFTER_ROLLBACK_GAS),
+            ));
         }
+        PromiseOrValue::Value(())
+    }
+
+    /// Always panics. Chained after a rolled-back action so the caller sees a failed promise.
+    #[private]
+    pub fn fail_after_rollback(&mut self) {
+        env::panic_str("meta pool action failed and was rolled back");
     }
 }

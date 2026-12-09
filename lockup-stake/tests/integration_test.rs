@@ -567,3 +567,46 @@ fn test_stake_with_nslp_clearing() {
         10000,
     );
 }
+
+fn lockup_deposited(root: &near_sdk_sim::UserAccount) -> u128 {
+    to_int(root.view(lockup_account_id(), "get_known_deposited_balance", b"{}"))
+}
+
+/// A stake/unstake/withdraw rejected by Meta Pool must not change the lockup's books
+#[test]
+fn test_failed_meta_pool_calls_do_not_change_lockup_accounting() {
+    let (root, _lockupy_testnet, lockup_stake, lockup) = setup();
+    storage_register(&root, lockup_account_id());
+    call(&root, lockup_account_id(), "select_staking_pool",
+        json!({ "staking_pool_account_id": LOCKUP_STAKE_CONTRACT_ID }), 0, 0);
+    let amount = 50000 * NEAR;
+    let args = json!({ "amount": amount.to_string() });
+    let balance_pre = lockup.account().unwrap().amount;
+
+    // failed deposit_and_stake: NEAR is refunded and nothing is booked
+    st_near_set_busy(&root, true);
+    call_some_fail(&root, lockup_account_id(), "deposit_and_stake", args.clone(), 0);
+    st_near_set_busy(&root, false);
+    assert_eq!(lockup_deposited(&root), 0);
+    assert_tolerance(lockup.account().unwrap().amount, balance_pre, 10);
+    assert_eq!(to_int(view!(lockup_stake.get_account_shares(lockup_account_id()))), 0);
+
+    // not left busy: a retry works
+    call(&root, lockup_account_id(), "deposit_and_stake", args.clone(), 0, 125 * TGAS);
+    assert_eq!(lockup_deposited(&root), amount);
+
+    // failed unstake
+    st_near_set_busy(&root, true);
+    call_some_fail(&root, lockup_account_id(), "unstake", args.clone(), 0);
+    st_near_set_busy(&root, false);
+    assert_eq!(lockup_deposited(&root), amount);
+    assert_eq!(to_int(view!(lockup_stake.get_account_shares(lockup_account_id()))), amount);
+    call(&root, lockup_account_id(), "unstake_all", json!({}), 0, 125 * TGAS);
+
+    // failed withdraw (Meta Pool has not retrieved the funds yet)
+    for _ in 0..5 {
+        wait_epoch(&root);
+    }
+    call_some_fail(&root, lockup_account_id(), "withdraw_from_staking_pool", args, 0);
+    assert_eq!(lockup_deposited(&root), amount);
+}
